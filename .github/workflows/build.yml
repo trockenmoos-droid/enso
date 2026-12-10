@@ -1,0 +1,101 @@
+name: Build ENSO
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            configure: cmake -B build -G "Visual Studio 17 2022" -A x64
+          - name: macOS
+            os: macos-26
+            configure: cmake -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          - name: Linux
+            os: ubuntu-22.04
+            configure: cmake -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DENSO_BUILD_RENDER_TEST=ON
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libxext-dev libfreetype-dev libfontconfig1-dev libgl1-mesa-dev
+
+      - name: Configure
+        shell: bash
+        run: ${{ matrix.configure }}
+
+      - name: Build VST3
+        shell: bash
+        run: cmake --build build --config Release --target ENSO_VST3 --parallel 4
+
+      - name: Render test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cmake --build build --config Release --target ENSORenderTest --parallel 4
+          mkdir -p render
+          ./build/ENSORenderTest_artefacts/Release/ENSORenderTest render
+
+      - name: Sign (macOS, ad-hoc)
+        if: runner.os == 'macOS'
+        run: codesign --force --deep --sign - "build/ENSO_artefacts/Release/VST3/ENSO.vst3"
+
+      - name: Package
+        shell: bash
+        run: |
+          VERSION=$(grep -m1 -oE 'project\(ENSO VERSION [0-9.]+' CMakeLists.txt | awk '{print $3}')
+          mkdir -p dist
+          cp README.md LICENSE dist/ 2>/dev/null || true
+          cp -R "build/ENSO_artefacts/Release/VST3/ENSO.vst3" dist/
+          cd dist
+          ZIP="ENSO-v${VERSION}-${{ matrix.name }}-VST3.zip"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "../$ZIP" . > /dev/null
+          else
+            zip -qry "../$ZIP" .
+          fi
+          echo "ZIP=$ZIP" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ENSO-${{ matrix.name }}
+          path: ${{ env.ZIP }}
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: ENSO-render-test
+          path: render/
+
+  release:
+    name: GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: ENSO-*
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*.zip
+          prerelease: ${{ contains(github.ref, 'beta') }}
+          generate_release_notes: true
